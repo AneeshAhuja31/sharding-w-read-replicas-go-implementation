@@ -1,0 +1,112 @@
+version: "3.9"
+
+networks:
+  pg-network:
+    driver: bridge
+
+volumes:
+  shard0_data:
+  shard0_replica_data:
+  shard1_data:
+  shard1_replica_data:
+
+services:
+  # =====================
+  # SHARD 0 PRIMARY
+  # =====================
+  shard0:
+    image: postgres:15
+    container_name: shard0
+    ports:
+      - "5433:5432"
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: pass
+    volumes:
+      - shard0_data:/var/lib/postgresql/data
+    command: >
+      postgres
+      -c wal_level=replica
+      -c max_wal_senders=10
+      -c listen_addresses='*'
+    networks:
+      - pg-network
+
+  # =====================
+  # SHARD 1 PRIMARY
+  # =====================
+  shard1:
+    image: postgres:15
+    container_name: shard1
+    ports:
+      - "5435:5432"
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: pass
+    volumes:
+      - shard1_data:/var/lib/postgresql/data
+    command: >
+      postgres
+      -c wal_level=replica
+      -c max_wal_senders=10
+      -c listen_addresses='*'
+    networks:
+      - pg-network
+
+  # =====================
+  # SHARD 0 REPLICA (SELF-BOOTSTRAPPING)
+  # =====================
+  shard0-replica:
+    image: postgres:15
+    container_name: shard0-replica
+    ports:
+      - "5434:5432"
+    environment:
+      POSTGRES_PASSWORD: pass
+    volumes:
+      - shard0_replica_data:/var/lib/postgresql/data
+    depends_on:
+      - shard0
+    command: >
+      bash -c "
+      if [ ! -f /var/lib/postgresql/data/PG_VERSION ]; then
+        echo 'Initializing shard0 replica';
+        pg_basebackup
+          -h shard0
+          -U repl
+          -D /var/lib/postgresql/data
+          -Fp -Xs -P -R;
+      fi;
+      exec postgres
+      "
+    networks:
+      - pg-network
+
+  # =====================
+  # SHARD 1 REPLICA (SELF-BOOTSTRAPPING)
+  # =====================
+  shard1-replica:
+    image: postgres:15
+    container_name: shard1-replica
+    ports:
+      - "5436:5432"
+    environment:
+      POSTGRES_PASSWORD: pass
+    volumes:
+      - shard1_replica_data:/var/lib/postgresql/data
+    depends_on:
+      - shard1
+    command: >
+      bash -c "
+      if [ ! -f /var/lib/postgresql/data/PG_VERSION ]; then
+        echo 'Initializing shard1 replica';
+        pg_basebackup
+          -h shard1
+          -U repl
+          -D /var/lib/postgresql/data
+          -Fp -Xs -P -R;
+      fi;
+      exec postgres
+      "
+    networks:
+      - pg-network
