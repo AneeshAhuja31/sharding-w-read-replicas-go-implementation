@@ -1,0 +1,145 @@
+# Step 0 — Create a Docker network
+
+This ensures all containers can see each other by name.
+```powershell
+docker network create pg-network
+```
+# Step 1 — Create volumes for shards & replicas
+
+```powershell
+# Shard0
+docker volume create shard0_data
+docker volume create shard0_replica_data
+
+# Shard1
+docker volume create shard1_data
+docker volume create shard1_replica_data
+```
+# Step 2 — Start primary shards
+
+We start each shard with replication settings:
+```powershell
+# Shard0 primary
+docker run -d `
+  --name shard0 `
+  --network pg-network `
+  -p 5433:5432 `
+  -e POSTGRES_USER=postgres `
+  -e POSTGRES_PASSWORD=pass `
+  -v shard0_data:/var/lib/postgresql/data `
+  postgres:15 `
+  postgres -c wal_level=replica -c max_wal_senders=10 -c listen_addresses='*'
+
+# Shard1 primary
+docker run -d `
+  --name shard1 `
+  --network pg-network `
+  -p 5435:5432 `
+  -e POSTGRES_USER=postgres `
+  -e POSTGRES_PASSWORD=pass `
+  -v shard1_data:/var/lib/postgresql/data `
+  postgres:15 `
+  postgres -c wal_level=replica -c max_wal_senders=10 -c listen_addresses='*'
+```
+
+✅ Wait a few seconds to ensure the containers are fully up.
+
+# Step 3 — Create replication user repl on both shards
+```powershell
+# Shard0
+docker exec -it shard0 psql -U postgres -c "CREATE ROLE repl WITH REPLICATION LOGIN PASSWORD 'replpass';"
+
+# Shard1
+docker exec -it shard1 psql -U postgres -c "CREATE ROLE repl WITH REPLICATION LOGIN PASSWORD 'replpass';"
+```
+# Step 4 — Allow replication in pg_hba.conf
+```powershell
+# Shard0
+docker exec -it shard0 bash -c "echo 'host replication repl 172.19.0.0/16 trust' >> /var/lib/postgresql/data/pg_hba.conf"
+docker restart shard0
+
+# Shard1
+docker exec -it shard1 bash -c "echo 'host replication repl 172.19.0.0/16 trust' >> /var/lib/postgresql/data/pg_hba.conf"
+docker restart shard1
+```
+
+Note: 172.19.0.0/16 is the subnet of pg-network. Replace it if your network uses a different subnet.
+
+# Step 5 — Base backup to replica volumes
+```powershell
+# Shard0 replica
+docker run --rm `
+  -v shard0_replica_data:/var/lib/postgresql/data `
+  --network pg-network `
+  postgres:15 `
+  pg_basebackup -h shard0 -D /var/lib/postgresql/data -U repl -Fp -Xs -P -R
+
+# Shard1 replica
+docker run --rm `
+  -v shard1_replica_data:/var/lib/postgresql/data `
+  --network pg-network `
+  postgres:15 `
+  pg_basebackup -h shard1 -D /var/lib/postgresql/data -U repl -Fp -Xs -P -R
+```
+
+<!-- # Step 6 — Create standby.signal to enable replica mode
+```powershell
+# Shard0 replica
+docker run --rm -v shard0_replica_data:/var/lib/postgresql/data postgres:15 bash -c "touch /var/lib/postgresql/data/standby.signal"
+
+# Shard1 replica
+docker run --rm -v shard1_replica_data:/var/lib/postgresql/data postgres:15 bash -c "touch /var/lib/postgresql/data/standby.signal"
+``` -->
+# Step 6 — Start replica containers
+```powershell
+# Shard0 replica
+docker run -d `
+  --name shard0-replica `
+  --network pg-network `
+  -p 5434:5432 `
+  -e POSTGRES_PASSWORD=pass `
+  -v shard0_replica_data:/var/lib/postgresql/data `
+  postgres:15
+
+# Shard1 replica
+docker run -d `
+  --name shard1-replica `
+  --network pg-network `
+  -p 5436:5432 `
+  -e POSTGRES_PASSWORD=pass `
+  -v shard1_replica_data:/var/lib/postgresql/data `
+  postgres:15
+```
+
+# ✅ Step 7 — Verify setup
+```powershell
+docker ps
+```
+
+You should see:
+
+| Container      | Port | Role    |
+| -------------- | ---- | ------- |
+| shard0         | 5433 | primary |
+| shard0-replica | 5434 | replica |
+| shard1         | 5435 | primary |
+| shard1-replica | 5436 | replica |
+
+Notes
+
+1. Use psql to connect:
+```powershell
+psql -h localhost -p 5433 -U postgres    # shard0 primary
+psql -h localhost -p 5434 -U postgres    # shard0 replica
+psql -h localhost -p 5435 -U postgres    # shard1 primary
+psql -h localhost -p 5436 -U postgres    # shard1 replica
+```
+
+2. All containers are on pg-network, so replicas can reach their primaries by hostname.
+
+3. Replication works because:
+
+- repl role exists
+- pg_hba.conf allows replication
+- pg_basebackup copied data
+- standby.signal enables replica mode
