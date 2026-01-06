@@ -5,11 +5,11 @@ import (
 	"fmt"
 	"log"
 
-	_ "github.com/lib/pq" //blank identifier import, import package but directly use it
+	_ "github.com/lib/pq" 
 )
 
 type DBGroup struct {
-	Primary *sql.DB // pointer type to database connection pool
+	Primary *sql.DB 
 	Replica *sql.DB
 }
 
